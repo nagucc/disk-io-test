@@ -1,0 +1,29 @@
+# Disk I/O Benchmark Configuration
+
+# Prometheus 配置
+prometheus:
+  # 推送模式: "pushgateway" 或 "remote_write"
+  # pushgateway: 推送到 Pushgateway
+  # remote_write: 直接推送到 Prometheus 的 remote_write 接口
+  mode: "remote_write"
+  
+  # Pushgateway 地址（当 mode 为 pushgateway 时使用）
+  pushgateway_url: "http://localhost:9091"
+  
+  # Remote Write 地址（当 mode 为 remote_write 时使用）
+  # Prometheus 的 remote_write 端点通常是: http://prometheus:9090/api/v1/write
+  remote_write_url: "http://localhost:9090/api/v1/write"
+  
+  # Basic Auth 认证（如果 Prometheus 启用了认证）
+  basic_auth:
+    username: ""
+    password: ""
+  
+  # 任务名称（用于分组）
+  job_name: "disk_io_benchmark"
+  
+  # 额外的标签（可选）
+  extra_labels:
+    # env: "production"
+    # region: "beijing"
+    # team: "ops"

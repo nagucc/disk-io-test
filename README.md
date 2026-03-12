@@ -7,7 +7,8 @@
 - **顺序写入测试**: 测试磁盘顺序写入性能
 - **顺序读取测试**: 测试磁盘顺序读取性能
 - **随机读取测试**: 测试磁盘随机读取性能
-- **随机写入测试**: 测试磁盘随机写入性能
+- **随机写入测试**: 测试磁盘随机读写性能
+- **Prometheus 集成**: 自动推送测试结果到 Prometheus Pushgateway
 
 ## 测试参数
 
@@ -137,12 +138,99 @@ Random Write   113.00       28930.61     345.678901ms
    ```
 5. **生产环境**: 建议不要在生产环境的重要数据目录运行此测试
 
+## Prometheus 集成
+
+工具支持将测试结果推送到 Prometheus，支持两种模式：
+1. **Pushgateway 模式**: 推送到 Pushgateway，再由 Prometheus 拉取
+2. **Remote Write 模式**: 直接推送到 Prometheus 的 remote_write 接口（支持 Basic Auth）
+
+### 配置方法
+
+创建 `config.yaml` 配置文件：
+
+```yaml
+# Prometheus 配置
+prometheus:
+  # 推送模式: "pushgateway" 或 "remote_write"
+  mode: "remote_write"
+  
+  # Pushgateway 地址（当 mode 为 pushgateway 时使用）
+  pushgateway_url: "http://localhost:9091"
+  
+  # Remote Write 地址（当 mode 为 remote_write 时使用）
+  remote_write_url: "http://localhost:9090/api/v1/write"
+  
+  # Basic Auth 认证（如果 Prometheus 启用了认证）
+  basic_auth:
+    username: "your-username"
+    password: "your-password"
+  
+  # 任务名称（用于分组）
+  job_name: "disk_io_benchmark"
+  
+  # 额外的标签（可选）
+  extra_labels:
+    env: "production"
+    region: "beijing"
+    team: "ops"
+```
+
+### 推送的指标
+
+| 指标名称 | 类型 | 标签 | 说明 |
+|---------|------|------|------|
+| `diskio_test_speed_mbps` | Gauge | `test_type`, `machine_ip`, `directory` | 测试速度 (MB/s) |
+| `diskio_test_iops` | Gauge | `test_type`, `machine_ip`, `directory` | IOPS |
+| `diskio_test_duration_seconds` | Gauge | `test_type`, `machine_ip`, `directory` | 测试持续时间(秒) |
+| `diskio_test_timestamp` | Gauge | - | 测试执行时间戳 |
+
+### 架构图
+
+#### Pushgateway 模式
+```mermaid
+flowchart LR
+    A[磁盘I/O测试工具<br/>多台机器] -->|推送指标| B[Pushgateway]
+    B -->|拉取指标| C[Prometheus]
+    C -->|查询/展示| D[Grafana]
+```
+
+#### Remote Write 模式（直接写入）
+```mermaid
+flowchart LR
+    A[磁盘I/O测试工具<br/>多台机器] -->|remote_write| B[Prometheus]
+    B -->|查询/展示| C[Grafana]
+```
+
+### Prometheus 配置示例
+
+#### 启用 Remote Write（如果需要）
+
+在 `prometheus.yml` 中启用 remote_write：
+
+```yaml
+# 启用 remote_write 接收端（实验性功能，需要 Prometheus 2.25+）
+# 启动参数添加: --enable-feature=remote-write-receiver
+
+# 或者使用 VictoriaMetrics/Cortex/Thanos 等支持 remote_write 的组件
+```
+
+#### Pushgateway 模式配置
+
+```yaml
+scrape_configs:
+  - job_name: 'pushgateway'
+    static_configs:
+      - targets: ['localhost:9091']
+    honor_labels: true
+```
+
 ## 项目结构
 
 ```
 disk-io-test/
 ├── disk_io_benchmark.go           # 源代码
 ├── go.mod                         # Go模块定义
+├── config.yaml                    # 配置文件示例
 ├── disk_io_benchmark_linux_amd64  # AMD64预编译二进制
 ├── disk_io_benchmark_linux_arm64  # ARM64预编译二进制
 └── README.md                      # 本文档

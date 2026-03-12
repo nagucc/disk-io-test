@@ -1,12 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/golang/snappy"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/push"
+	"github.com/prometheus/prometheus/prompb"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -14,8 +24,25 @@ const (
 	BlockSize     = 4 * 1024           // 4KB
 	RandomIoCount = 10000              // Random IO count
 	TestFileName  = "disk_test_file.tmp"
+	ConfigFile    = "config.yaml"
 )
 
+// Config 配置文件结构
+type Config struct {
+	Prometheus struct {
+		Mode           string            `yaml:"mode"`
+		PushgatewayURL string            `yaml:"pushgateway_url"`
+		RemoteWriteURL string            `yaml:"remote_write_url"`
+		BasicAuth      struct {
+			Username string `yaml:"username"`
+			Password string `yaml:"password"`
+		} `yaml:"basic_auth"`
+		JobName     string            `yaml:"job_name"`
+		ExtraLabels map[string]string `yaml:"extra_labels"`
+	} `yaml:"prometheus"`
+}
+
+// TestResult 测试结果结构
 type TestResult struct {
 	TestName   string
 	Duration   time.Duration
@@ -29,6 +56,13 @@ func main() {
 	fmt.Println("      Linux Disk I/O Benchmark Tool")
 	fmt.Println("========================================")
 	fmt.Println()
+
+	// 加载配置
+	config := loadConfig()
+
+	// 获取本机 IP
+	machineIP := getMachineIP()
+	fmt.Printf("Machine IP:     %s\n", machineIP)
 
 	// Get test directory
 	testDir := "."
@@ -86,6 +120,243 @@ func main() {
 
 	// Print summary
 	printSummary(results)
+
+	// 推送指标到 Prometheus
+	fmt.Println()
+	fmt.Println("Pushing metrics to Prometheus...")
+	if err := pushMetrics(config, results, machineIP, testDir); err != nil {
+		fmt.Printf("Warning: Failed to push metrics: %v\n", err)
+	} else {
+		fmt.Println("Metrics pushed successfully!")
+	}
+}
+
+// 加载配置文件
+func loadConfig() Config {
+	config := Config{}
+	config.Prometheus.Mode = "pushgateway"
+	config.Prometheus.JobName = "disk_io_benchmark"
+	config.Prometheus.PushgatewayURL = "http://localhost:9091"
+	config.Prometheus.RemoteWriteURL = "http://localhost:9090/api/v1/write"
+
+	data, err := os.ReadFile(ConfigFile)
+	if err != nil {
+		fmt.Printf("Warning: Config file not found, using defaults\n")
+		return config
+	}
+
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		fmt.Printf("Warning: Failed to parse config file: %v\n", err)
+		return config
+	}
+
+	return config
+}
+
+// 获取本机 IP 地址
+func getMachineIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "unknown"
+	}
+
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ipnet.IP.To4() != nil {
+				return ipnet.IP.String()
+			}
+		}
+	}
+
+	return "unknown"
+}
+
+// 推送指标到 Prometheus
+func pushMetrics(config Config, results []TestResult, machineIP, testDir string) error {
+	switch config.Prometheus.Mode {
+	case "remote_write":
+		return pushMetricsRemoteWrite(config, results, machineIP, testDir)
+	case "pushgateway":
+		return pushMetricsPushgateway(config, results, machineIP, testDir)
+	default:
+		return fmt.Errorf("unknown push mode: %s", config.Prometheus.Mode)
+	}
+}
+
+// 使用 Remote Write 协议推送到 Prometheus
+func pushMetricsRemoteWrite(config Config, results []TestResult, machineIP, testDir string) error {
+	// 构建时间序列数据
+	timestamp := time.Now().UnixMilli()
+	timeseries := []prompb.TimeSeries{}
+
+	// 为每个测试结果创建指标
+	for _, result := range results {
+		labels := []prompb.Label{
+			{Name: "__name__", Value: "diskio_test_speed_mbps"},
+			{Name: "test_type", Value: result.TestName},
+			{Name: "machine_ip", Value: machineIP},
+			{Name: "directory", Value: testDir},
+			{Name: "job", Value: config.Prometheus.JobName},
+		}
+		// 添加额外标签
+		for k, v := range config.Prometheus.ExtraLabels {
+			labels = append(labels, prompb.Label{Name: k, Value: v})
+		}
+		timeseries = append(timeseries, prompb.TimeSeries{
+			Labels: labels,
+			Samples: []prompb.Sample{
+				{Timestamp: timestamp, Value: result.SpeedMBps},
+			},
+		})
+
+		labels = []prompb.Label{
+			{Name: "__name__", Value: "diskio_test_iops"},
+			{Name: "test_type", Value: result.TestName},
+			{Name: "machine_ip", Value: machineIP},
+			{Name: "directory", Value: testDir},
+			{Name: "job", Value: config.Prometheus.JobName},
+		}
+		for k, v := range config.Prometheus.ExtraLabels {
+			labels = append(labels, prompb.Label{Name: k, Value: v})
+		}
+		timeseries = append(timeseries, prompb.TimeSeries{
+			Labels: labels,
+			Samples: []prompb.Sample{
+				{Timestamp: timestamp, Value: result.IOPS},
+			},
+		})
+
+		labels = []prompb.Label{
+			{Name: "__name__", Value: "diskio_test_duration_seconds"},
+			{Name: "test_type", Value: result.TestName},
+			{Name: "machine_ip", Value: machineIP},
+			{Name: "directory", Value: testDir},
+			{Name: "job", Value: config.Prometheus.JobName},
+		}
+		for k, v := range config.Prometheus.ExtraLabels {
+			labels = append(labels, prompb.Label{Name: k, Value: v})
+		}
+		timeseries = append(timeseries, prompb.TimeSeries{
+			Labels: labels,
+			Samples: []prompb.Sample{
+				{Timestamp: timestamp, Value: result.Duration.Seconds()},
+			},
+		})
+	}
+
+	// 添加时间戳指标
+	labels := []prompb.Label{
+		{Name: "__name__", Value: "diskio_test_timestamp"},
+		{Name: "machine_ip", Value: machineIP},
+		{Name: "directory", Value: testDir},
+		{Name: "job", Value: config.Prometheus.JobName},
+	}
+	for k, v := range config.Prometheus.ExtraLabels {
+		labels = append(labels, prompb.Label{Name: k, Value: v})
+	}
+	timeseries = append(timeseries, prompb.TimeSeries{
+		Labels: labels,
+		Samples: []prompb.Sample{
+			{Timestamp: timestamp, Value: float64(time.Now().Unix())},
+		},
+	})
+
+	// 构建 WriteRequest
+	req := &prompb.WriteRequest{
+		Timeseries: timeseries,
+	}
+
+	// 序列化并压缩
+	data, err := req.Marshal()
+	if err != nil {
+		return fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	compressed := snappy.Encode(nil, data)
+
+	// 发送 HTTP 请求
+	httpReq, err := http.NewRequest("POST", config.Prometheus.RemoteWriteURL, bytes.NewReader(compressed))
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+
+	httpReq.Header.Set("Content-Type", "application/x-protobuf")
+	httpReq.Header.Set("Content-Encoding", "snappy")
+	httpReq.Header.Set("X-Prometheus-Remote-Write-Version", "0.1.0")
+
+	// 添加 Basic Auth
+	if config.Prometheus.BasicAuth.Username != "" {
+		auth := base64.StdEncoding.EncodeToString([]byte(config.Prometheus.BasicAuth.Username + ":" + config.Prometheus.BasicAuth.Password))
+		httpReq.Header.Set("Authorization", "Basic "+auth)
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("failed to send request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("remote write failed with status %d: %s", resp.StatusCode, string(body))
+	}
+
+	return nil
+}
+
+// 推送到 Pushgateway
+func pushMetricsPushgateway(config Config, results []TestResult, machineIP, testDir string) error {
+	// 创建指标
+	speedGauge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "diskio_test_speed_mbps",
+		Help: "Disk I/O test speed in MB/s",
+	}, []string{"test_type", "machine_ip", "directory"})
+
+	iopsGauge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "diskio_test_iops",
+		Help: "Disk I/O test IOPS",
+	}, []string{"test_type", "machine_ip", "directory"})
+
+	durationGauge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "diskio_test_duration_seconds",
+		Help: "Disk I/O test duration in seconds",
+	}, []string{"test_type", "machine_ip", "directory"})
+
+	timestampGauge := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "diskio_test_timestamp",
+		Help: "Unix timestamp of the test execution",
+	})
+
+	// 设置指标值
+	for _, result := range results {
+		speedGauge.WithLabelValues(result.TestName, machineIP, testDir).Set(result.SpeedMBps)
+		iopsGauge.WithLabelValues(result.TestName, machineIP, testDir).Set(result.IOPS)
+		durationGauge.WithLabelValues(result.TestName, machineIP, testDir).Set(result.Duration.Seconds())
+	}
+	timestampGauge.Set(float64(time.Now().Unix()))
+
+	// 创建推送器
+	pusher := push.New(config.Prometheus.PushgatewayURL, config.Prometheus.JobName).
+		Collector(speedGauge).
+		Collector(iopsGauge).
+		Collector(durationGauge).
+		Collector(timestampGauge).
+		Grouping("machine_ip", machineIP).
+		Grouping("directory", testDir)
+
+	// 添加额外标签
+	for key, value := range config.Prometheus.ExtraLabels {
+		pusher = pusher.Grouping(key, value)
+	}
+
+	// 添加 Basic Auth（如果配置了）
+	if config.Prometheus.BasicAuth.Username != "" {
+		pusher = pusher.BasicAuth(config.Prometheus.BasicAuth.Username, config.Prometheus.BasicAuth.Password)
+	}
+
+	// 推送指标
+	return pusher.Push()
 }
 
 // Sequential Write Test
